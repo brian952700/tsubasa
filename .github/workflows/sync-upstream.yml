@@ -1,0 +1,80 @@
+name: Sync Tsubasa
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sync-upstream.yml']
+permissions:
+  contents: write
+concurrency: sync-tsubasa
+jobs:
+  sync:
+    if: github.repository == 'brian952700/tsubasa'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UP: AFK-in-RL/tsubasa
+    steps:
+      - name: Merge upstream without force
+        id: source
+        continue-on-error: true
+        run: gh api -X POST repos/$GITHUB_REPOSITORY/merge-upstream -f branch=main
+      - name: Copy tags without replacing existing refs
+        run: |
+          gh auth setup-git
+          git init --bare mirror.git
+          cd mirror.git
+          git fetch -q https://github.com/$UP.git '+refs/tags/*:refs/tags/*'
+          git push https://github.com/$GITHUB_REPOSITORY.git --tags
+      - name: Mirror releases and verify assets
+        shell: python
+        run: |
+          import os, subprocess, json, tempfile, hashlib, pathlib, urllib.parse
+          src, dst = os.environ['UP'], os.environ['GITHUB_REPOSITORY']
+          def gh(*args):
+              return subprocess.check_output(['gh',*args])
+          def releases(repo):
+              pages=json.loads(gh('api','--paginate','--slurp',f'repos/{repo}/releases?per_page=100'))
+              return {r['tag_name']:r for page in pages for r in page if not r['draft']}
+          def get(repo,tag):
+              return json.loads(gh('api',f'repos/{repo}/releases/tags/'+urllib.parse.quote(tag,safe='')))
+          def meta(r):
+              return {k:r[k] for k in ('name','body','prerelease')}
+          old=releases(dst)
+          total=0
+          for tag,r in reversed(list(releases(src).items())):
+              print(tag,flush=True)
+              data=meta(r)
+              if tag not in old or meta(old[tag])!=data:
+                  url=f'repos/{dst}/releases'
+                  if tag in old:
+                      url+='/'+str(old[tag]['id'])
+                  else:
+                      data['tag_name']=tag
+                  subprocess.run(['gh','api','-X','PATCH' if tag in old else 'POST',url,'--input','-'],input=json.dumps(data).encode(),stdout=subprocess.DEVNULL,check=True)
+              current=old.get(tag) or get(dst,tag)
+              def assets(rel):
+                  return {a['name']:(a['size'],a.get('digest')) for a in rel['assets']}
+              have=assets(current)
+              for a in r['assets']:
+                  n=a['name']
+                  if pathlib.Path(n).name!=n or n in ('','.','..') or '#' in n: raise ValueError(n)
+                  digest=a.get('digest')
+                  if digest and have.get(n)==(a['size'],digest): continue
+                  with tempfile.TemporaryDirectory() as d:
+                      p=pathlib.Path(d)/n
+                      with p.open('wb') as f:
+                          subprocess.run(['gh','api','-H','Accept: application/octet-stream',a['url']],stdout=f,check=True)
+                      with p.open('rb') as f:
+                          actual='sha256:'+hashlib.file_digest(f,'sha256').hexdigest()
+                      assert p.stat().st_size==a['size'] and (not digest or actual==digest),n
+                      if have.get(n)!=(a['size'],actual):
+                          gh('release','upload',tag,str(p),'--repo',dst,'--clobber')
+                      a['digest']=actual
+              assert assets(r).items() <= assets(get(dst,tag)).items(),tag
+              total+=len(r['assets'])
+          print('Verified assets:',total)
+      - if: steps.source.outcome == 'failure'
+        run: exit 1
